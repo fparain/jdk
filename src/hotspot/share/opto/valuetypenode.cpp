@@ -510,12 +510,69 @@ struct FlatArrayAccessContext {
   ciValueKlass* _element_klass;
   DecoratorSet _decorators;
   int _stack_adj;
+  bool _can_be_nullable;
+  bool _can_be_null_free_atomic;
+  bool _can_be_null_free_non_atomic;
 
   FlatArrayAccessContext(GraphKit* kit, ValueTypeNode* node, RegionNode* region, PhiNode* mem,
                          PhiNode* io, Node* base, Node* idx, ciValueKlass* element_klass,
                          DecoratorSet decorators, int stack_adj) :
     _kit(kit), _node(node), _region(region), _mem(mem), _io(io), _base(base), _idx(idx),
-    _element_klass(element_klass), _decorators(decorators), _stack_adj(stack_adj) {}
+    _element_klass(element_klass), _decorators(decorators), _stack_adj(stack_adj) {
+    const TypeAryPtr* ary = kit->gvn().type(base)->as_aryptr();
+    assert(ary->is_flat(), "caller must establish flatness");
+    const bool may_be_atomic = ary->is_atomic() || !ary->klass_is_exact();
+    _can_be_nullable = !ary->is_null_free() && may_be_atomic && element_klass->has_nullable_atomic_layout();
+    _can_be_null_free_non_atomic = !ary->is_not_null_free() && !ary->is_atomic() &&
+                                element_klass->has_null_free_non_atomic_layout();
+    _can_be_null_free_atomic = false;
+    if (!ary->is_not_null_free() && may_be_atomic) {
+      // A null-free atomic request can select a naturally atomic class's non-atomic layout.
+      const ArrayDescription ad =
+          element_klass->array_description_of_array_properties(ArrayProperties::Default().with_null_restricted());
+      _can_be_null_free_atomic = ad.is_flat() && ad.flat_layout().is_atomic();
+    }
+  }
+
+  bool stop_if_no_layout() const {
+    if (_kit->stopped()) {
+      return true;
+    }
+    if (_can_be_nullable || _can_be_null_free_atomic || _can_be_null_free_non_atomic) {
+      return false;
+    }
+    _kit->halt(_kit->control(), _kit->frameptr(), "No compatible flat array layout");
+    _kit->set_control(_kit->top());
+    return true;
+  }
+
+  void split_on_nullability(Node*& null_free, Node*& nullable) const {
+    const bool can_null_free = _can_be_null_free_atomic || _can_be_null_free_non_atomic;
+    if (can_null_free && _can_be_nullable) {
+      Node* test = _kit->null_free_array_test(_base);
+      IfNode* iff = _kit->create_and_map_if(_kit->control(), test, PROB_FAIR, COUNT_UNKNOWN);
+      null_free = _kit->IfTrue(iff);
+      nullable = _kit->IfFalse(iff);
+    } else {
+      null_free = can_null_free ? _kit->control() : _kit->top();
+      nullable = _can_be_nullable ? _kit->control() : _kit->top();
+    }
+  }
+
+  // split_on_atomicity assumes that the control flow is already in a branch where the array is guaranteed
+  // to be null-free.
+  void split_on_atomicity(Node*& atomic, Node*& non_atomic) const {
+    assert(_can_be_null_free_atomic || _can_be_null_free_non_atomic, "must have a null-free layout");
+    if (_can_be_null_free_atomic && _can_be_null_free_non_atomic) {
+      Node* test = _kit->null_free_atomic_array_test(_base, _element_klass);
+      IfNode* iff = _kit->create_and_map_if(_kit->control(), test, PROB_FAIR, COUNT_UNKNOWN);
+      atomic = _kit->IfTrue(iff);
+      non_atomic = _kit->IfFalse(iff);
+    } else {
+      atomic = _can_be_null_free_atomic ? _kit->control() : _kit->top();
+      non_atomic = _can_be_null_free_non_atomic ? _kit->control() : _kit->top();
+    }
+  }
 };
 
 static ValueTypeNode* do_flat_array_access(const FlatArrayAccessContext& ctx, bool is_atomic, bool is_null_free,
@@ -531,24 +588,31 @@ static ValueTypeNode* do_flat_array_access(const FlatArrayAccessContext& ctx, bo
                             array_klass, "Flat array class meta-data unavailable", false, /*keep_exact_action=*/false);
     return nullptr;
   }
+  assert(array_klass->is_flat_array_klass() && array_klass->is_elem_null_free() == is_null_free &&
+         array_klass->is_elem_atomic() == is_atomic, "layout guard must select the requested physical layout");
   ValueTypeNode* res = nullptr;
   Node* cast = ctx._kit->cast_to_flat_array(ctx._base, array_klass, true);
-  if (!cast->is_top()) {
-    Node* ptr = ctx._kit->array_element_address(cast, ctx._idx, T_FLAT_ELEMENT);
-    if (is_read) {
-      res = ValueTypeNode::make_from_flat(ctx._kit, ctx._element_klass, cast, ptr,
-                                          is_atomic, false, is_null_free,
-                                          ctx._decorators);
-    } else {
-      assert(ctx._node != nullptr, "Store to a flat array needs a ValueTypeNode");
-      ctx._node->store_flat(ctx._kit, cast, ptr, is_atomic, false,
-                            is_null_free, ctx._decorators);
-    }
-
-    ctx._region->init_req(region_idx, ctx._kit->control());
-    ctx._mem->set_req(region_idx, ctx._kit->reset_memory());
-    ctx._io->set_req(region_idx, ctx._kit->i_o());
+  assert(!cast->is_top(), "Callers should have checked that the branch is not dead and the layout is supported");
+  if (cast->is_top()) {
+    PreserveJVMState pjvms(ctx._kit);
+    ctx._kit->inc_sp(ctx._stack_adj);
+    ctx._kit->halt(ctx._kit->control(), ctx._kit->frameptr(), "Unsupported flat array layout");
+    return nullptr;
   }
+  Node* ptr = ctx._kit->array_element_address(cast, ctx._idx, T_FLAT_ELEMENT);
+  if (is_read) {
+    res = ValueTypeNode::make_from_flat(ctx._kit, ctx._element_klass, cast, ptr,
+                                        is_atomic, false, is_null_free,
+                                        ctx._decorators);
+  } else {
+    assert(ctx._node != nullptr, "Store to a flat array needs a ValueTypeNode");
+    ctx._node->store_flat(ctx._kit, cast, ptr, is_atomic, false,
+                          is_null_free, ctx._decorators);
+  }
+
+  ctx._region->init_req(region_idx, ctx._kit->control());
+  ctx._mem->set_req(region_idx, ctx._kit->reset_memory());
+  ctx._io->set_req(region_idx, ctx._kit->i_o());
   return res;
 }
 
@@ -574,13 +638,16 @@ void ValueTypeNode::store_flat_array(GraphKit* kit, Node* base, Node* idx) {
   gvn.set_type(io, Type::ABIO);
   kit->record_for_igvn(io);
 
-  Node* bol_null_free = kit->null_free_array_test(base); // Argument evaluation order is undefined in C++ and since this sets control, it needs to come first
-  IfNode* iff_null_free = kit->create_and_map_if(kit->control(), bol_null_free, PROB_FAIR, COUNT_UNKNOWN);
-
   FlatArrayAccessContext faac(kit, this, region, mem, io, base, idx, vk, decorators, /* stack_adj */0);
+  if (faac.stop_if_no_layout()) {
+    return;
+  }
+  Node* null_free_ctl;
+  Node* nullable_ctl;
+  faac.split_on_nullability(null_free_ctl, nullable_ctl);
 
   // Nullable
-  kit->set_control(kit->IfFalse(iff_null_free));
+  kit->set_control(nullable_ctl);
   if (!kit->stopped()) {
     assert(vk->has_nullable_atomic_layout(), "element type %s does not have a nullable flat layout", vk->name()->as_utf8());
     kit->set_all_memory(input_memory_state);
@@ -588,15 +655,16 @@ void ValueTypeNode::store_flat_array(GraphKit* kit, Node* base, Node* idx) {
   }
 
   // Null-free
-  kit->set_control(kit->IfTrue(iff_null_free));
+  kit->set_control(null_free_ctl);
   if (!kit->stopped()) {
     kit->set_all_memory(input_memory_state);
 
-    Node* bol_atomic = kit->null_free_atomic_array_test(base, vk);
-    IfNode* iff_atomic = kit->create_and_map_if(kit->control(), bol_atomic, PROB_FAIR, COUNT_UNKNOWN);
+    Node* atomic_ctl;
+    Node* non_atomic_ctl;
+    faac.split_on_atomicity(atomic_ctl, non_atomic_ctl);
 
     // Atomic
-    kit->set_control(kit->IfTrue(iff_atomic));
+    kit->set_control(atomic_ctl);
     if (!kit->stopped()) {
       assert(vk->has_null_free_atomic_layout(), "element type %s does not have a null-free atomic flat layout", vk->name()->as_utf8());
       kit->set_all_memory(input_memory_state);
@@ -604,7 +672,7 @@ void ValueTypeNode::store_flat_array(GraphKit* kit, Node* base, Node* idx) {
     }
 
     // Non-atomic
-    kit->set_control(kit->IfFalse(iff_atomic));
+    kit->set_control(non_atomic_ctl);
     if (!kit->stopped()) {
       assert(vk->has_null_free_non_atomic_layout(), "element type %s does not have a null-free non-atomic flat layout", vk->name()->as_utf8());
       kit->set_all_memory(input_memory_state);
@@ -612,6 +680,11 @@ void ValueTypeNode::store_flat_array(GraphKit* kit, Node* base, Node* idx) {
     }
   }
 
+  // if all branches are stopped, set control to top instead of returning a region without predecessors
+  if (faac._region->Value(&faac._kit->gvn()) == Type::TOP) {
+    faac._kit->set_control(faac._kit->top());
+    return;
+  }
   kit->set_control(region);
   kit->set_all_memory(mem);
   kit->set_i_o(io);
@@ -1680,12 +1753,15 @@ ValueTypeNode* ValueTypeNode::make_from_flat_array(GraphKit* kit, ciValueKlass* 
   kit->record_for_igvn(io);
 
   FlatArrayAccessContext faac(kit, nullptr, region, mem, io, base, idx, vk, decorators, /* stack_adj */ 2);
-
-  Node* bol_null_free = kit->null_free_array_test(base); // Argument evaluation order is undefined in C++ and since this sets control, it needs to come first
-  IfNode* iff_null_free = kit->create_and_map_if(kit->control(), bol_null_free, PROB_FAIR, COUNT_UNKNOWN);
+  if (faac.stop_if_no_layout()) {
+    return make_null(gvn, vk);
+  }
+  Node* null_free_ctl;
+  Node* nullable_ctl;
+  faac.split_on_nullability(null_free_ctl, nullable_ctl);
 
   // Nullable
-  kit->set_control(kit->IfFalse(iff_null_free));
+  kit->set_control(nullable_ctl);
   if (!kit->stopped()) {
     assert(vk->has_nullable_atomic_layout(), "element type %s does not have a nullable flat layout", vk->name()->as_utf8());
     kit->set_all_memory(input_memory_state);
@@ -1693,15 +1769,16 @@ ValueTypeNode* ValueTypeNode::make_from_flat_array(GraphKit* kit, ciValueKlass* 
   }
 
   // Null-free
-  kit->set_control(kit->IfTrue(iff_null_free));
+  kit->set_control(null_free_ctl);
   if (!kit->stopped()) {
     kit->set_all_memory(input_memory_state);
 
-    Node* bol_atomic = kit->null_free_atomic_array_test(base, vk);
-    IfNode* iff_atomic = kit->create_and_map_if(kit->control(), bol_atomic, PROB_FAIR, COUNT_UNKNOWN);
+    Node* atomic_ctl;
+    Node* non_atomic_ctl;
+    faac.split_on_atomicity(atomic_ctl, non_atomic_ctl);
 
     // Atomic
-    kit->set_control(kit->IfTrue(iff_atomic));
+    kit->set_control(atomic_ctl);
     if (!kit->stopped()) {
       assert(vk->has_null_free_atomic_layout(), "element type %s does not have a null-free atomic flat layout", vk->name()->as_utf8());
       kit->set_all_memory(input_memory_state);
@@ -1709,7 +1786,7 @@ ValueTypeNode* ValueTypeNode::make_from_flat_array(GraphKit* kit, ciValueKlass* 
     }
 
     // Non-Atomic
-    kit->set_control(kit->IfFalse(iff_atomic));
+    kit->set_control(non_atomic_ctl);
     if (!kit->stopped()) {
       assert(vk->has_null_free_non_atomic_layout(), "element type %s does not have a null-free non-atomic flat layout", vk->name()->as_utf8());
       kit->set_all_memory(input_memory_state);
@@ -1717,11 +1794,15 @@ ValueTypeNode* ValueTypeNode::make_from_flat_array(GraphKit* kit, ciValueKlass* 
     }
   }
 
+  // if all branches are stopped, set control to top instead of returning a region without predecessors
+  if (faac._region->Value(&faac._kit->gvn()) == Type::TOP) {
+    faac._kit->set_control(faac._kit->top());
+    return make_null(gvn, vk);
+  }
+
   ValueTypeNode* vt = nullptr;
-  if (vt_nullable == nullptr && vt_null_free == nullptr && vt_non_atomic == nullptr) {
-    // All paths are dead
-    vt = make_null(gvn, vk);
-  } else if (vt_nullable == nullptr && vt_null_free == nullptr) {
+  assert(!(vt_nullable == nullptr && vt_null_free == nullptr && vt_non_atomic == nullptr), "Should be handled above");
+  if (vt_nullable == nullptr && vt_null_free == nullptr) {
     vt = vt_non_atomic;
   } else if (vt_nullable == nullptr && vt_non_atomic == nullptr) {
     vt = vt_null_free;

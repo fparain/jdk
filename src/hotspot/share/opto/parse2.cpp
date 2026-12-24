@@ -285,6 +285,7 @@ void Parse::array_store(BasicType bt) {
         }
       } ideal.else_(); {
         // Flat array
+        PreserveJVMState pjvms(this);
         sync_kit(ideal);
         if (!array_type->is_not_flat()) {
           // Try to determine the value klass type of the stored value
